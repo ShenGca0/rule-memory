@@ -1,0 +1,27 @@
+{
+  "name": "@shengca0/rule-memory",
+  "version": "2.6.1",
+  "description": "Keep project rules, outstanding work and action receipts across context compactions and new chats.",
+  "keywords": [
+    "agent-skills",
+    "codex",
+    "skill",
+    "long-running-tasks",
+    "rule-memory"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ShenGca0/rule-memory.git"
+  },
+  "homepage": "https://github.com/ShenGca0/rule-memory#readme",
+  "bugs": {
+    "url": "https://github.com/ShenGca0/rule-memory/issues"
+  },
+  "files": [
+    "SKILL.md",
+    "agents/",
+    "references/",
+    "scripts/"
+  ],
+  "license": "UNLICENSED"
+}

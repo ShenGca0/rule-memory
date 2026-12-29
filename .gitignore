@@ -1,0 +1,17 @@
+__pycache__/
+*.py[cod]
+*.tgz
+*.zip
+node_modules/
+.env
+.env.*
+.vscode/
+.idea/
+.venv/
+.DS_Store
+Thumbs.db
+*.log
+*.tmp
+.agents/
+.codex/
+skills-lock.json
