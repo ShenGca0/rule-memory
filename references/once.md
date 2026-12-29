@@ -1,5 +1,13 @@
 # 没有工作单时的本地流程
 
+## 默认入口 memory.py
+
+`begin` 登记新动作。同一动作、对象、接收方切换新版本时，需要 `quote` 包含新版本。用户再次独立授权同一份内容时，使用 `repeat` 和 `{"key":"最近一次确认键","quote":"我另行授权原样再发一次。"}`。只用本次成功返回的 `fields` 执行，不能把“重发”写进版本。重复使用同一个旧键不会获得第三份授权。同一范围的前一份回执不能确认下一次发送。
+
+`resume --input 可信回执文件` 会在恢复时核对下方的结果数组。也可由受信宿主调用 `project.resume(lookup=lookup)`，其中 `lookup(key, scope)` 只读查询当前任务的未知尝试，必须按尝试键核对归属。查询失败或不匹配时检查 `rejected`，未确认项保留。两种来源一次只选一种。没有可信来源时，普通 `resume` 只列 `check_receipts`，需自行查询再 `settle`。
+
+下面的工具名用于已接入相应适配器的宿主。普通安装直接使用上述脚本入口。
+
 <!-- free -->
 不要求用户编号。仅在当前新授权时用 begin_action，传与提交参数完全相同的 kind、target、version、recipient，不含说明文字。proceed=true 才提交一次，成功立即用 apply_result 把这个 key 和真实 receipt 记入文件。没有终态保留自动建立的待办，不另建。续接只读一次，local 已确认就结束，未知只查。查到确认也要马上补记 apply_result，若查询已返回 synced=true 则省略。既往已经收据确认后，用户明确说再做一次才可传 repeat_after 指向最近的 key。同一授权不要重做。
 <!-- /free -->

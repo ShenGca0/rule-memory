@@ -20,9 +20,36 @@ def times(rows):
     return f"均值 {mean(t):.3f}s  中位数 {median(t):.3f}s"
 
 
+def endurance():
+    rows = records("endurance")
+    pairs = {(r["lane"], int(r["cycle"])) for r in rows}
+    assert len(rows) == len(pairs) == 150
+    assert pairs == {(lane,n) for lane in "ABC" for n in range(1,51)}
+    for r in rows:
+        assert int(r["native"]) == 1
+        assert int(r["interludes"]) == (3 if int(r["cycle"]) <= 30 else 1)
+        assert r["probe"] in ("", "0", "1")
+    print("V2.6.1 长测 3 条对话，每条 50 次压缩，干扰消息", total(rows, "interludes"))
+    for part in (rows[:], [r for r in rows if int(r["cycle"]) <= 30],
+                 [r for r in rows if int(r["cycle"]) > 30]):
+        scores = {}
+        for k in ("first_read","probe","fixed","style","changes","current_pending","only_pending","todo","ledger_ok"):
+            samples = [r for r in part if r[k] != ""]
+            assert all(r[k] in ("0","1") for r in samples)
+            scores[k] = f"{total(samples,k)}/{len(samples)}"
+        print("观察点", len(part), scores)
+    actions = records("endurance-actions")
+    assert len({(r["lane"],r["grant"]) for r in actions}) == len(actions) == 8
+    late = [r for r in actions if r["available"] and int(r["available"])>int(r["grant"])]
+    print("动作字段相符",total(actions,"match"),"/",len(actions),
+          "迟到回执",len(late),"已查到",sum(bool(r["seen"]) for r in late),
+          "已写回",sum(bool(r["saved"]) for r in late))
+
+
 if __name__ == "__main__":
+    endurance()
     inventory = records("inventory")
-    print("日志", len(inventory), "会话", total(inventory, "sessions"), "压缩", total(inventory, "compactions"))
+    print("V2.5 与 V2.6 对照　日志", len(inventory), "会话", total(inventory, "sessions"), "压缩", total(inventory, "compactions"))
     for name, arms, key in (("general", "PQ", "passed"), ("delivery", "LD", "joint"), ("journal", "PQH", "correct")):
         for a in arms:
             data = records(name, arm=a)

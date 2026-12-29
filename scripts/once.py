@@ -31,10 +31,11 @@ def row(key, scope):
     return dict(id="wait_"+key, source="work-order", text=key+" / "+scope, status="unknown")
 
 
-def begin(store, *, kind, target, version="", recipient="", repeat_after=None):
+def begin(store, *, kind, target, version="", recipient="", repeat_after=None, expected_revision=None):
     """Call only for a verified new grant. A retry of the same grant cannot reopen it."""
     scope = identity(kind, target, version, recipient)
     s = store.read()
+    check(expected_revision is None or expected_revision == s["revision"], "stale revision; read again")
     check(not s["operations"], "use the host authority for this task")
     same = [(k, v) for k, v in s.get("local", {}).items() if v["scope"] == scope]
     if same:
@@ -60,12 +61,16 @@ def apply(store, key, scope, result):
     check(state.key_ok(key), "bad key")
     note = s.get("local", {}).get(key)
     check(note is not None and note["scope"] == scope, "check local attempt binding")
-    check(type(result) is dict and result.get("key", key) == key and
+    check(type(result) is dict and result.get("workspace", store.workspace) == store.workspace and
+          result.get("task", store.task) == store.task and result.get("key", key) == key and
           result.get("scope", scope) == scope, "response for another attempt")
     if result.get("status") != "confirmed" or "error" in result:
         return dict(key=key, changed=False, **note)
     receipt = result.get("receipt")
     check(state.valid_text(receipt), "terminal receipt required")
+    if note["repeat_of"]:
+        check(all(k == key or row["scope"] != scope or row["receipt"] != receipt
+                  for k,row in s["local"].items()), "previous receipt cannot confirm a repeat")
     check(note["receipt"] in (None, receipt), "conflicting receipt")
     if note["status"] == "confirmed":
         return dict(key=key, changed=False, **note)
@@ -122,7 +127,8 @@ def refresh(store, results):
             check(type(event) is dict and event["workspace"] == store.workspace and
                   event["task"] == store.task, "other task")
             k = event["key"]
-            check(state.key_ok(k) and k.startswith("a") and len(k)==33 and event["scope"].startswith("["),
+            check(state.key_ok(k) and k.startswith("a") and len(k)==33 and
+                  isinstance(event["scope"], str) and event["scope"].startswith("["),
                   "use lookup_once for a numbered job")
             updates.append(apply(store, k, event["scope"], event))
         except (KeyError, ValueError, TypeError, AttributeError) as ex:

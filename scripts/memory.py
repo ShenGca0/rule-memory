@@ -5,8 +5,10 @@ import hashlib
 import importlib.util
 import json
 import os
+import re
 import sys
 import tempfile
+import unicodedata
 import uuid
 
 
@@ -19,11 +21,66 @@ def load(name):
 
 state = load("state")
 check = state.check
+EDIT = ("done", "replace", "revoke")
+WRITES = ("save", "new", "begin", "repeat", "settle", "collect", *EDIT)
 
 
 def view(s):
-    return {k: s[k] for k in ("task", "revision", "active", "pending", "open", "local", "operations")
-            if k in s}
+    result = {k: s[k] for k in ("task", "revision", "active", "pending", "open", "local", "operations")
+              if k in s}
+    unresolved = [k for k, v in s.get("local", {}).items() if v["status"] == "unknown"]
+    if unresolved:
+        result["check_receipts"] = unresolved
+        result["next_step"] = "只查询。查到终态后立即用 settle 保存该 key 和真实 result，核实待办已清。"
+    return result
+
+
+def action_fields(scope):
+    values = json.loads(scope)
+    check(type(values) is list and len(values) == 4 and all(type(v) is str for v in values),
+          "expected an unnumbered action")
+    return dict(zip(("kind", "target", "version", "recipient"), values))
+
+
+def reserve(st, action, payload, user_text):
+    once = load("once")
+    data = dict(state.clean(payload))
+    quote = data.pop("quote", None)
+    snapshot = st.read()
+    notes = snapshot.get("local", {})
+    if action == "repeat":
+        check(set(data) == {"key"} and state.key_ok(data["key"]), "repeat needs key and quote only")
+        prior = data["key"]
+        check(prior in notes and notes[prior]["status"] == "confirmed", "verify prior result first")
+        check(state.valid_text(quote), "quote the new, independent authorization")
+        data = dict(action_fields(notes[prior]["scope"]), repeat_after=prior)
+    else:
+        check(set(data) <= {"kind","target","version","recipient","repeat_after"},
+              "use begin for a new scope or repeat with the prior key and new authorization")
+        if data.get("repeat_after") is not None:
+            check(state.valid_text(quote), "repeat needs a new authorization quote")
+    if quote is not None:
+        check(state.valid_text(quote) and (user_text is None or quote in user_text),
+              "use an exact excerpt from the current user turn")
+    scope = once.identity(**{k:v for k,v in data.items() if k != "repeat_after"})
+    fields = action_fields(scope)
+    if action == "begin" and all(v["scope"] != scope for v in notes.values()):
+        for v in notes.values():
+            if not v["scope"].startswith("["):
+                continue
+            old = action_fields(v["scope"])
+            if all(old[k] == fields[k] for k in ("kind", "target", "recipient")):
+                version = fields["version"]
+                pattern = r"(?<![A-Za-z0-9_])" + re.escape(version) + r"(?![A-Za-z0-9_])"
+                check(version and quote and re.search(pattern, unicodedata.normalize("NFC", quote)),
+                      "quote the exact new version. For another copy use repeat with the original key, never rename it")
+                break
+    gate = once.begin(st, expected_revision=snapshot["revision"], **data)
+    gate["fields"] = fields
+    if not gate["proceed"]:
+        gate["next_step"] = ("已确认，不再执行。只有新的明确授权才用 repeat，传最新 key 和授权原话 quote，四个字段保持原样。"
+                             if gate["status"] == "confirmed" else "状态未知，只查询原尝试，不得改名重提。")
+    return gate
 
 
 def task_summary(s):
@@ -85,7 +142,8 @@ class Project:
             result.append(task_summary(obj))
         return result
 
-    def resume(self, key=None):
+    def resume(self, key=None, *, results=None, lookup=None):
+        check(not (results and lookup is not None), "choose a single trusted result source")
         if key:
             st = self.store(key)
         else:
@@ -99,26 +157,50 @@ class Project:
         s = st.read()
         check(s["revision"] > 0, "empty task, do not retry old actions")
         self.bind(st)
-        return dict(status="restored", **view(s))
+        audit = {}
+        if results:
+            batch = load("once").read_results(st, results)
+            s = batch.pop("state")
+            audit.update(batch)
+        elif lookup is not None:
+            # Only application code can supply this read-only callback.
+            once = load("once")
+            audit = dict(updates=[], rejected=[])
+            for attempt, note in s.get("local", {}).items():
+                if note["status"] != "unknown" or not note["scope"].startswith("["):
+                    continue
+                try:
+                    audit["updates"].append(once.lookup_once(st, attempt, lookup))
+                except (OSError, ValueError, KeyError, TypeError) as exc:
+                    audit["rejected"].append({"key":attempt, "error":str(exc)})
+            s = st.read()
+        return dict(status="restored", **audit, **view(s))
 
-    def use(self, action, payload=None, key=None, results=None):
+    def use(self, action, payload=None, key=None, results=None, *, user_text=None, lookup=None):
+        if user_text is not None:
+            check(type(user_text) is str, "expected current user text")
+        if lookup is not None:
+            check(action == "resume" and callable(lookup), "lookup requires resume")
         if action == "list":
             return dict(candidates=self.catalog())
         if action == "resume":
-            return self.resume(key)
+            return self.resume(key, results=results, lookup=lookup)
         check(key is None, "use resume --task to select a task")
         st = None if action == "new" else self.current()
         if action == "read":
             if not st:
                 return {"status": "unbound", "next": "resume for previous work or save for a new task"}
             return dict(status="current", **view(st.read()))
+        if action in EDIT:
+            check(st is not None and state.clean(payload).get(action), "include the edit field, revision and quote")
+            action = "save"
         if action in ("save", "new"):
             # Don't silently switch projects or fork a stale task on a failed revision check.
             if not st:
                 fresh = self.thread if action == "save" and self.thread else ("job-" + uuid.uuid4().hex)
                 st = self.store(fresh)
                 check(not st.file.exists(), "new task already exists, read again")
-            s = save(st, payload)
+            s = save(st, payload, user_text=user_text)
             self.bind(st)
             return dict(status="saved", **view(s))
         check(st is not None, "no bound task; resume or save the initial task first")
@@ -126,9 +208,9 @@ class Project:
             state.clean(payload)
             check(set(payload) == {"source", "items"} and isinstance(payload["items"], list), "use source and items")
             return view(load("local").collect(st, **payload))
+        if action in ("begin", "repeat"):
+            return reserve(st, action, payload, user_text)
         once = load("once")
-        if action == "begin":
-            return once.begin(st, **state.clean(payload))
         if action == "settle":
             state.clean(payload)
             check(set(payload) == {"key","result"}, "use the attempt key and original business result")
@@ -146,7 +228,7 @@ class Project:
         raise ValueError("unsupported action")
 
 
-def save(st, payload):
+def save(st, payload, *, user_text=None):
     """Append in one atomic write. Destructive changes require an observed revision and a quote."""
     state.clean(payload)
     allowed = {"active","pending","open","revision","replace","done","revoke","quote"}
@@ -157,14 +239,21 @@ def save(st, payload):
     replace = payload.get("replace", {})
     done = payload.get("done", [])
     revoke = payload.get("revoke", [])
+    quote = payload.get("quote")
+    if type(done) is dict:
+        check(state.valid_text(quote) and all(state.valid_text(q) and q in quote for q in done.values()),
+              "supply an acceptance excerpt for each id from the same user quote")
+        done = list(done)
     check(type(replace) is dict and type(done) is list and type(revoke) is list, "expected update map and id arrays")
+    check(type(payload.get("done")) is dict or len(done) <= 1,
+          "multiple items need done as {id: acceptance excerpt} for each accepted item")
     touched = list(replace) + done + revoke
     check(all(state.key_ok(k) for k in touched) and len(touched)==len(set(touched)), "invalid or duplicate id")
-    quote = payload.get("quote")
     if touched or "revision" in payload:
         check(type(payload.get("revision")) is int and payload["revision"] == s["revision"], "read again before editing")
     if touched:
         check(state.valid_text(quote), "exact user confirmation or correction required")
+        check(user_text is None or quote in user_text, "quote must come from this user turn")
     for k in touched:
         check(k in old, "unknown id")
         area, prior = old[k]
@@ -183,16 +272,34 @@ def save(st, payload):
     for area, prefix in (("active","r"),("pending","p"),("open","t")):
         values = payload.get(area, [])
         check(type(values) is list, "expected text arrays")
-        known = {replace.get(r["id"], r["text"]) for r in s[area] if r["id"] not in done+revoke}
+        retained = [r for r in s[area] if r["id"] not in done+revoke]
+        known = {replace.get(r["id"], r["text"]) for r in retained}
+        topics = {r["scope"]:(r["id"],replace.get(r["id"],r["text"])) for r in retained
+                  if r.get("source") == "skill-user" and r.get("scope","").startswith("topic:")}
         for n, value in enumerate(values, 1):
+            scope = None
+            if type(value) is dict:
+                check(area in ("active","pending") and set(value)=={"topic","text"} and
+                      state.valid_text(value["topic"]) and len(value["topic"])<=96,
+                      "topic and text are supported for active or pending")
+                scope = "topic:" + unicodedata.normalize("NFC", value["topic"].strip())
+                value = value["text"]
             check(state.valid_text(value), "keep only approved, short excerpts")
             text = value.strip()
-            if text in known:
+            if scope in topics:
+                prior, original = topics[scope]
+                check(original == text, f"topic already recorded as {prior}. Skip paraphrases, use replace with revision and quote for changes")
                 continue
+            if scope is None and text in known:
+                continue
+            check(text not in known, "existing text has another scope. Read the record and reuse its id")
             known.add(text)
             uid = f"{prefix}{s['revision']+1}_{n}"
             check(uid not in old, "id conflict")
             row = dict(id=uid, source="skill-user", text=text, evidence=text)
+            if scope:
+                row["scope"] = scope
+                topics[scope] = uid, text
             if area=="open":
                 row.update(status="todo", scope="text")
             if area=="pending":
@@ -210,8 +317,7 @@ def save(st, payload):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("action", nargs="?", default="read",
-                   choices=["read","resume","list","new","save","begin","settle","sync","collect"])
+    p.add_argument("action", nargs="?", default="read", choices=["read","resume","list","sync",*WRITES])
     p.add_argument("--workspace", default=".")
     p.add_argument("--root")
     p.add_argument("--task")
@@ -220,7 +326,7 @@ def main():
     try:
         project = Project(args.workspace, args.root)
         payload = None
-        if args.action in ("new","save","begin","settle","collect"):
+        if args.action in WRITES:
             if args.input:
                 with Path(args.input).open("rb") as f:
                     raw = f.read(state.LIMIT+1)
