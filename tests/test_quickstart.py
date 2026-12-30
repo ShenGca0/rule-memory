@@ -86,7 +86,7 @@ class QuickStart(unittest.TestCase):
 
     def test_receipt_binding_across_sessions(self):
         self.a.use("save",dict(active=["once"]))
-        args=dict(kind="archive",target="D",version="v3")
+        args=dict(kind="archive",target="D",version="v3",quote="Archive D v3.")
         k=self.a.use("begin",args)
         self.b.use("resume")
         self.assertFalse(self.b.use("begin",args)["proceed"])

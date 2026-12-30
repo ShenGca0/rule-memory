@@ -46,10 +46,15 @@ def note(store,action,key,*,scope=None,proof=None,repeat_of=None):
             snap=store._mutate(dict(revision=snap["revision"]),host=reserve)
             proceed=True
     else:
-        check(type(proof) is dict and proof.get("status")=="confirmed" and "error" not in proof,
+        check(type(proof) is dict and proof.get("status")=="confirmed" and proof.get("error") is None,
               "keep unknown until a confirmed result with receipt")
         receipt=proof.get("receipt")
         check(prior and state.valid_text(receipt) and repeat_of is None,"need prior attempt and terminal receipt")
+        check(all(proof.get(k,v)==v for k,v in dict(task=store.task,workspace=store.workspace,
+              key=key,scope=scope).items()),"response for another attempt")
+        if prior["repeat_of"]:
+            check(all(k==key or row["scope"]!=scope or row["receipt"]!=receipt
+                      for k,row in snap["local"].items()),"previous receipt cannot confirm a repeat")
         check(prior["receipt"] in (None,receipt),"receipt conflict")
         if prior["status"]!="confirmed":
             def settle(s):
@@ -87,10 +92,10 @@ def acknowledge(store,revision,ids,quote):
 
 
 def collect(store,source,active=None,pending=None,items=None):
-    turn=module("turn").Turn(store,source)
     if items is not None:
         check(active is None and pending is None,"use one mode")
-        return module("lines").collect_checked(turn,dict(items=items))
+        return module("lines").collect_batch(store,source,items)
+    turn=module("turn").Turn(store,source)
     return module("lines").capture(turn,dict(active=active or [],pending=pending or []))
 
 
@@ -110,8 +115,7 @@ def main():
         if a.action=="read":out=store.read()
         elif a.action=="checklist":out=module("lines").checklist(store.read())
         elif a.action in ("collect","ack","settle"):
-            raw=Path(a.input).read_bytes() if a.input else sys.stdin.buffer.read()
-            data=state.clean(json.loads(raw.decode("utf-8-sig")))
+            data=state.clean(json.loads(state.read_input(a.input)))
             if a.action=="settle":
                 out=note(store,"settle",a.key,scope=a.scope,proof=data,repeat_of=a.repeat_of)
             else:out=(collect if a.action=="collect" else acknowledge)(store,**data)

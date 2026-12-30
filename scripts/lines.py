@@ -36,8 +36,9 @@ def classify(turn, selection, retire=None):
         raise ValueError("labels required")
     labels=selection["labels"]
     raw=turn.source.splitlines()
-    if (type(labels) is not str or not raw or any(not v.strip() for v in raw)
-        or len(labels)!=len(raw) or set(labels)-set("RPX")):
+    if (type(labels) is not str or not raw
+        or len(labels)!=len(raw) or set(labels)-set("RPX")
+        or any(not v.strip() and labels[i]!="X" for i,v in enumerate(raw))):
         raise ValueError(f"exactly {len(raw)} letters R/P/X required for nonempty lines")
     areas={"R":"active","P":"pending"}
     data={area:[i for i,k in enumerate(labels,1) if k==mark] for mark,area in areas.items()}
@@ -54,33 +55,48 @@ def checklist(snapshot):
     return {area:[row["text"] for row in snapshot[area]] for area in ("active","pending")}
 
 
-def _labels(turn, selection):
-    """Map unique excerpts back to full original lines before writing anything."""
+def _labels(source, selection):
+    """Index nonempty lines without renumbering. Ambiguous excerpts need a physical line number."""
     if type(selection) is not dict or set(selection)!={"items"}:
         raise ValueError("items required")
     items=selection["items"]
-    raw=turn.source.splitlines()
-    if not raw or any(not v.strip() for v in raw) or type(items) is not list or len(items)!=len(raw):
-        raise ValueError(f"each of the {len(raw)} nonempty lines needs one item")
-    labels=[""]*len(raw)
+    raw=source.splitlines()
+    n=sum(bool(v.strip()) for v in raw)
+    if not n or type(items) is not list or len(items)!=n:
+        raise ValueError(f"each of the {n} nonempty lines needs one item")
+    labels=["" if v.strip() else "X" for v in raw]
+    seen={}
     for pair in items:
-        if type(pair) is not dict or set(pair)!={"quote","mark"}:
-            raise ValueError("use exactly quote and mark")
+        if type(pair) is not dict or set(pair) not in ({"quote","mark"},{"quote","mark","line"}):
+            raise ValueError("use quote, mark and optionally line")
         quote=pair["quote"]
         if type(quote) is not str or not quote.strip():
             raise ValueError("use an exact nonempty excerpt")
-        hits=[i for i,line in enumerate(raw) if quote in line]
+        if "line" in pair:
+            line=pair["line"]
+            if type(line) is not int or not 1<=line<=len(raw) or quote not in raw[line-1]:
+                raise ValueError("line does not match the original excerpt")
+            hits=[line-1]
+        else:
+            hits=[i for i,line in enumerate(raw) if quote in line]
         if len(hits)!=1 or labels[hits[0]]:
             raise ValueError(f"copy one distinct longer literal excerpt per line, check {quote[:40]!r}")
         mark=pair["mark"]
         if mark not in ("明确","待定","跳过"):
             raise ValueError("mark must be 明确, 待定, or 跳过")
-        labels[hits[0]]={"明确":"R","待定":"P","跳过":"X"}[mark]
+        idx=hits[0]
+        text=raw[idx].strip()
+        if text in seen:
+            if seen[text]!=mark:raise ValueError("duplicate lines with different labels need review")
+            labels[idx]="X"
+        else:
+            seen[text]=mark
+            labels[idx]={"明确":"R","待定":"P","跳过":"X"}[mark]
     return {"labels":"".join(labels)}
 
 
 def identify(turn, selection):
-    return classify(turn, _labels(turn, selection))
+    return classify(turn, _labels(turn.source, selection))
 
 
 def collect_checked(turn, selection):
@@ -97,9 +113,49 @@ def collect_checked(turn, selection):
                         and "answer" not in current and "conclusion" not in current):
         raise ValueError("review row changed, inspect before revising")
     try:
-        labels=_labels(turn,selection)
+        labels=_labels(source,selection)
     except ValueError as err:
         if not current:
             turn.save({"pending":[dict(id=key,text=source,scope="capture-review",status="deferred")]})
         raise ValueError(f"unclassified, held for review as {key}: {err}") from err
     return classify(turn, labels, current)
+
+
+def collect_batch(store, source, items):
+    """Standalone CLI path. Commit the quote and classified records in one revision."""
+    if type(source) is not str or not source.strip() or len(source)>512:
+        raise ValueError("use a non-empty batch of up to 512 characters")
+    snap=store.read()
+    rev=snap["revision"]
+    delta={"revision":rev}
+    key="review_"+hashlib.sha256(source.encode("utf8")).hexdigest()[:40]
+    previous=next((row for row in snap["pending"] if row["id"]==key),None)
+    if previous and not (previous.get("scope")=="capture-review" and previous.get("status")=="deferred"
+                         and previous["text"]==previous.get("evidence")==source
+                         and previous["source"].startswith("model@turn/")
+                         and not {"question","answer","conclusion"}.intersection(previous)):
+        raise ValueError("review row changed, inspect before revising")
+    try:
+        labels=_labels(source,{"items":items})["labels"]
+    except ValueError as exc:
+        if not previous:
+            delta["pending"]=[dict(id=key,text=source,scope="capture-review",status="deferred",
+                                   evidence=source,source=f"model@turn/{rev+1}")]
+            store.patch(delta, source_text=source, observed_quote=source)
+        raise ValueError(f"unclassified, held for review as {key}: {exc}") from exc
+    if previous:
+        delta.update(remove=[key],reason="Reviewed the original source and classified all lines")
+    for i,(mark,text) in enumerate(zip(labels,source.splitlines()),1):
+        if mark=="X":continue
+        area="active" if mark=="R" else "pending"
+        other="pending" if mark=="R" else "active"
+        if any(r["id"]!=key and r.get("scope")!="capture-review" and r["text"].strip()==text.strip()
+               for r in snap[other]):
+            raise ValueError(f"line {i} already in {other}. Resolve the original entry first")
+        if any(row["id"]!=key and row["text"].strip()==text.strip() for row in snap[area]):
+            continue
+        row=dict(id=f"m{rev+1}r{i}",text=text,source=f"model@turn/{rev+1}/{i}",evidence=text)
+        if area=="pending":row["status"]="deferred"
+        delta.setdefault(area,[]).append(row)
+    if len(delta)==1:return snap
+    return store.patch(delta,source_text=source,observed_quote=source)

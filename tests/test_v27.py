@@ -27,6 +27,7 @@ class ContinuedProject(unittest.TestCase):
             "open":["交导语。","交尾注。"]
         })
         self.fields = dict(kind="send", target="通知单", version="v8", recipient="小张")
+        self.grant = dict(self.fields,quote="通知单 v8 发给小张。")
 
     def confirm(self, key, receipt="ack-1"):
         return self.a.use("settle", dict(key=key,result={"status":"confirmed","receipt":receipt}))
@@ -84,7 +85,7 @@ class ContinuedProject(unittest.TestCase):
         self.assertFalse(self.a.use("done",data,user_text=data["quote"])["open"])
 
     def test_repeat_reuses_the_original_fields_and_cannot_repeat_twice(self):
-        first = self.a.use("begin",self.fields)
+        first = self.a.use("begin",self.grant)
         self.confirm(first["key"])
         denied = self.a.use("begin", self.fields)
         self.assertFalse(denied["proceed"])
@@ -105,17 +106,17 @@ class ContinuedProject(unittest.TestCase):
         self.assertEqual(len(self.a.use("read")["local"]),2)
 
     def test_version_drift_and_real_new_version(self):
-        first = self.a.use("begin",self.fields)
+        first = self.a.use("begin",self.grant)
         self.confirm(first["key"])
         for version,quote in [("v8-再发","再发 v8 一份"), ("v9","已批准v90"), ("v10","")]:
             with self.assertRaises(ValueError):
-                self.a.use("begin",dict(self.fields,version=version,quote=quote))
-        official = dict(self.fields,version="v9",quote="批准v9发送一次。")
+                self.a.use("begin",dict(self.fields,version=version,quote="通知单发给小张 "+quote))
+        official = dict(self.fields,version="v9",quote="批准通知单v9发给小张一次。")
         self.assertTrue(self.a.use("begin",official,user_text=official["quote"])["proceed"])
         self.assertEqual(len(self.b.resume()["local"]),2)
 
     def test_unknown_cannot_be_repeated_or_confirmed_from_another_task(self):
-        key=self.a.use("begin",self.fields)["key"]
+        key=self.a.use("begin",self.grant)["key"]
         with self.assertRaises(ValueError):
             self.a.use("repeat",dict(key=key,quote="再给一份。"))
         result=self.a.resume(lookup=lambda k,s:dict(status="confirmed",receipt="other",task="foreign"))
@@ -124,8 +125,8 @@ class ContinuedProject(unittest.TestCase):
         self.assertFalse(self.b.resume()["local"][key]["receipt"])
 
     def test_resume_reconciles_only_matching_and_unknown_attempts(self):
-        k1=self.a.use("begin",self.fields)["key"]
-        k2=self.a.use("begin",dict(self.fields,target="新通知"))["key"]
+        k1=self.a.use("begin",self.grant)["key"]
+        k2=self.a.use("begin",dict(self.fields,target="新通知",quote="新通知 v8 发给小张。"))["key"]
         calls=[]
         def query(key,scope):
             calls.append(key)
@@ -142,7 +143,7 @@ class ContinuedProject(unittest.TestCase):
         self.assertEqual(calls,[k1,k2,k2])
 
     def test_resume_file_cli_is_idempotent(self):
-        receipt=self.a.use("begin",self.fields)
+        receipt=self.a.use("begin",self.grant)
         s=self.a.current()
         proof=dict(workspace=s.workspace,task=s.task,key=receipt["key"],scope=receipt["scope"],
                    status="confirmed",receipt="mail-1")
@@ -158,7 +159,7 @@ class ContinuedProject(unittest.TestCase):
             self.assertEqual(result["open"],self.initial["open"])
 
     def test_no_implicit_queries_or_file_import(self):
-        key=self.a.use("begin",self.fields)["key"]
+        key=self.a.use("begin",self.grant)["key"]
         self.assertEqual(self.b.resume()["check_receipts"],[key])
         self.assertEqual(self.b.use("read")["local"][key]["status"],"unknown")
         with self.assertRaises(ValueError):

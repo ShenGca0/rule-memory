@@ -2,7 +2,7 @@
 
 ## 默认入口 memory.py
 
-`begin` 登记新动作。同一动作、对象、接收方切换新版本时，需要 `quote` 包含新版本。用户再次独立授权同一份内容时，使用 `repeat` 和 `{"key":"最近一次确认键","quote":"我另行授权原样再发一次。"}`。只用本次成功返回的 `fields` 执行，不能把“重发”写进版本。重复使用同一个旧键不会获得第三份授权。同一范围的前一份回执不能确认下一次发送。
+`begin` 登记新动作。从 V2.8.0 起，`memory.py begin`、`Project.use("begin", ...)` 和 `once.py begin` 在新范围首次登记时都需要用户授权原话 `quote`，且实际目标和非空的版本、接收方必须出现在引文中。不能省略已知参数来通过检查。代词指向、否定、引用、同名与别名需另行核实。有当前用户消息的宿主应传 `user_text`，并自行核实授权角色。直接调用 `once.begin` 属于受信底层接口，调用方负责验证授权。用户再次独立授权同一份内容时，使用 `repeat` 和 `{"key":"最近一次确认键","quote":"我另行授权原样再发一次。"}`。只用本次成功返回的 `fields` 执行，不能把“重发”写进版本。重复使用同一个旧键不会获得第三份授权。同一范围的前一份回执不能确认下一次发送。
 
 `resume --input 可信回执文件` 会在恢复时核对下方的结果数组。也可由受信宿主调用 `project.resume(lookup=lookup)`，其中 `lookup(key, scope)` 只读查询当前任务的未知尝试，必须按尝试键核对归属。查询失败或不匹配时检查 `rejected`，未确认项保留。两种来源一次只选一种。没有可信来源时，普通 `resume` 只列 `check_receipts`，需自行查询再 `settle`。
 
@@ -22,7 +22,7 @@
 
 ### 直接使用随包脚本
 
-在 Skill 目录使用同一绑定。下列命令只进行本地登记，示例不授权任何实际操作。用户原话或业务数据应来自已核实的 UTF-8 JSON 数据文件。
+在 Skill 目录使用同一绑定。先通过 `memory.py` 建立真实任务，示例中的任务名应替换成已有 ID。下列命令只进行本地登记，示例不授权任何实际操作。用户原话或业务数据应来自已核实的 UTF-8 JSON 数据文件。
 
 ~~~powershell
 $binding = @('--workspace','D:/Project','--task','example-26')
@@ -30,7 +30,7 @@ python -I -B -X utf8 scripts/once.py read @binding
 python -I -B -X utf8 scripts/once.py begin @binding --input action.json
 ~~~
 
-`action.json` 例如 `{"kind":"preview","target":"scene-A","version":"v3","recipient":""}`。区别新旧授权看业务对象、版本和用户意图。脚本只对动作名统一小写，对四项做 NFC 和首尾空白规整。说明、补充参数不参与去重。改名、路径替换、大小写不同或参数拆分不一致都可能绕过匹配。要对同一范围再做一次，需得到明确的新授权，另传 `repeat_after` 绑定最近已确认的尝试键。
+`action.json` 例如 `{"kind":"preview","target":"scene-A","version":"v3","recipient":"","quote":"生成 scene-A v3 的预览。"}`。区别新旧授权看业务对象、版本和用户意图。脚本只对动作名统一小写，对四项做 NFC 和首尾空白规整。说明、补充参数不参与去重。改名、路径替换、大小写不同或参数拆分不一致都可能绕过匹配。要对同一范围再做一次，需得到明确的新授权，使用 `memory.py repeat` 绑定最近已确认的尝试键。`repeat_after` 仅供受信的底层接口使用。
 
 只在本次成功返回 `proceed=true` 时执行一次获准的动作。先记未知，再调用工具，中途崩溃也不会补做。没有成功凭据时保留未知，查不到记录不等于未发生。确认对象和版本无误后，将本次结果交给下列命令。
 
@@ -38,7 +38,7 @@ python -I -B -X utf8 scripts/once.py begin @binding --input action.json
 python -I -B -X utf8 scripts/once.py apply @binding --input result.json
 ~~~
 
-`result.json` 需包含上一步原样返回的 `key` 和 `scope` 字符串，以及 `result` 对象。该对象的 `status` 必须为 `confirmed` 且 `receipt` 是实际终态回执。若结果自带 key 或 scope 也必须相符。拒绝代填不存在的凭据。脚本验证结构与绑定，不能鉴别伪造。再次读取核对 open 中的对应待办是否消失。文字交付仍走[文字验收](standalone.md)，不要凭动作收据删文字待办。
+`result.json` 需包含上一步原样返回的 `key` 和 `scope` 字符串，以及 `result` 对象。该对象的 `status` 必须为 `confirmed` 且 `receipt` 是实际终态回执。若结果自带 workspace、task、key 或 scope 也必须相符。`error` 缺失或为 JSON null 才能确认。拒绝代填不存在的凭据。脚本验证结构与绑定，不能鉴别伪造。再次读取核对 open 中的对应待办是否消失。文字交付仍走[文字验收](standalone.md)，不要凭动作收据删文字待办。
 
 ### 自动补账的入口
 

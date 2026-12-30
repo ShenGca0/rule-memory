@@ -64,7 +64,7 @@ def apply(store, key, scope, result):
     check(type(result) is dict and result.get("workspace", store.workspace) == store.workspace and
           result.get("task", store.task) == store.task and result.get("key", key) == key and
           result.get("scope", scope) == scope, "response for another attempt")
-    if result.get("status") != "confirmed" or "error" in result:
+    if result.get("status") != "confirmed" or result.get("error") is not None:
         return dict(key=key, changed=False, **note)
     receipt = result.get("receipt")
     check(state.valid_text(receipt), "terminal receipt required")
@@ -188,9 +188,12 @@ def main():
         elif a.action == "read":
             result = read_results(store, a.input)
         else:
-            raw = Path(a.input).read_bytes() if a.input else sys.stdin.buffer.read()
-            data = state.clean(json.loads(raw.decode("utf-8-sig")))
-            result = (begin if a.action=="begin" else apply)(store, **data)
+            data = state.clean(json.loads(state.read_input(a.input)))
+            if a.action == "begin":
+                check(store.file.is_file(), "save the task before reserving an action")
+                result = load("memory").reserve(store,"begin",data,None)
+            else:
+                result = apply(store, **data)
         print(json.dumps(result, ensure_ascii=False))
         return 2 if result.get("rejected") else (3 if result.get("done") is False else 0)
     except (ValueError, TypeError, KeyError, OSError, RecursionError) as ex:

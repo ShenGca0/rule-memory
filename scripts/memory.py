@@ -22,7 +22,7 @@ def load(name):
 state = load("state")
 check = state.check
 EDIT = ("done", "replace", "revoke")
-WRITES = ("save", "new", "begin", "repeat", "settle", "collect", *EDIT)
+WRITES = ("save", "new", "begin", "repeat", "settle", "collect", "purge-materials", *EDIT)
 
 
 def view(s):
@@ -32,7 +32,22 @@ def view(s):
     if unresolved:
         result["check_receipts"] = unresolved
         result["next_step"] = "只查询。查到终态后立即用 settle 保存该 key 和真实 result，核实待办已清。"
+    # Older snapshots can have the same topic or text on both sides. Never pick a winner.
+    active = {k:row["id"] for row in s["active"] for k in identities(row)}
+    for row in s["pending"]:
+        other = next((active[k] for k in identities(row) if k in active),None)
+        if other:
+            result["review_conflict"] = [other,row["id"]]
+            break
     return result
+
+
+def identities(row):
+    if row.get("scope")=="capture-review":
+        return
+    yield ("text",unicodedata.normalize("NFC",row["text"].strip()))
+    if row.get("scope","").startswith("topic:"):
+        yield ("topic",row["scope"])
 
 
 def action_fields(scope):
@@ -55,26 +70,32 @@ def reserve(st, action, payload, user_text):
         check(state.valid_text(quote), "quote the new, independent authorization")
         data = dict(action_fields(notes[prior]["scope"]), repeat_after=prior)
     else:
-        check(set(data) <= {"kind","target","version","recipient","repeat_after"},
+        check(set(data) <= {"kind","target","version","recipient"},
               "use begin for a new scope or repeat with the prior key and new authorization")
-        if data.get("repeat_after") is not None:
-            check(state.valid_text(quote), "repeat needs a new authorization quote")
     if quote is not None:
         check(state.valid_text(quote) and (user_text is None or quote in user_text),
               "use an exact excerpt from the current user turn")
     scope = once.identity(**{k:v for k,v in data.items() if k != "repeat_after"})
     fields = action_fields(scope)
     if action == "begin" and all(v["scope"] != scope for v in notes.values()):
-        for v in notes.values():
-            if not v["scope"].startswith("["):
+        check(state.valid_text(quote), "new action requires the user's authorization quote")
+        evidence = unicodedata.normalize("NFC", quote)
+        for field in ("target","version","recipient"):
+            value = fields[field]
+            if not value:
                 continue
-            old = action_fields(v["scope"])
-            if all(old[k] == fields[k] for k in ("kind", "target", "recipient")):
-                version = fields["version"]
-                pattern = r"(?<![A-Za-z0-9_])" + re.escape(version) + r"(?![A-Za-z0-9_])"
-                check(version and quote and re.search(pattern, unicodedata.normalize("NFC", quote)),
-                      "quote the exact new version. For another copy use repeat with the original key, never rename it")
-                break
+            pattern = re.escape(value)
+            if value[0].isascii() and value[0].isalnum():
+                pattern = r"(?<![A-Za-z0-9_.-])" + pattern
+            if value[-1].isascii() and value[-1].isalnum():
+                pattern += r"(?![A-Za-z0-9_-]|\.[A-Za-z0-9])"
+            check(re.search(pattern, evidence), f"quote the exact {field}. A continuation cannot authorize a new action")
+        if not fields["version"]:
+            for v in notes.values():
+                if v["scope"].startswith("["):
+                    old = action_fields(v["scope"])
+                    check(any(old[k] != fields[k] for k in ("kind", "target", "recipient")),
+                          "cannot drop the prior version. For another copy use repeat with the original key")
     gate = once.begin(st, expected_revision=snapshot["revision"], **data)
     gate["fields"] = fields
     if not gate["proceed"]:
@@ -95,8 +116,10 @@ class Project:
         self.path = Path(workspace).resolve(strict=True)
         self.root = root
         # Never persist the raw value of an arbitrary environment variable.
-        thread = thread or os.getenv("CODEX_THREAD_ID") or os.getenv("CODEX_SESSION_ID")
-        self.thread = thread if state.key_ok(thread) else None
+        if thread is not None:
+            check(state.key_ok(thread), "invalid session identifier")
+        self.thread = thread or next((os.getenv(k) for k in
+            ("CODEX_THREAD_ID","CODEX_SESSION_ID","RULE_MEMORY_SESSION") if state.key_ok(os.getenv(k))), None)
         self.folder = self.store("index").folder
         name = hashlib.sha256((self.thread or "terminal").encode()).hexdigest()
         self.pin = self.folder / ("session-" + name + ".ref")
@@ -130,17 +153,23 @@ class Project:
         finally:
             tmp.unlink(missing_ok=True)
 
-    def catalog(self):
+    def inventory(self):
         result = []
+        unreadable = 0
         for p in sorted(self.folder.glob("task-*.json")):
-            check(not p.is_symlink() and p.stat().st_size <= state.LIMIT, "unsafe or oversized task")
-            obj = json.loads(p.read_text(encoding="utf8"))
-            key = state.clean(obj).get("task")
-            st = self.store(key)
-            check(st.file == p, "inconsistent task path")
-            state.validate_snapshot(obj, st.workspace, st.task)
-            result.append(task_summary(obj))
-        return result
+            try:
+                check(not p.is_symlink(), "invalid snapshot link")
+                obj = json.loads(state.read_input(p))
+                st = self.store(state.clean(obj).get("task"))
+                check(st.file == p, "inconsistent task path")
+                state.validate_snapshot(obj, st.workspace, st.task)
+                result.append(task_summary(obj))
+            except (ValueError, OSError, TypeError, KeyError, RecursionError):
+                unreadable += 1
+        return dict(candidates=result, unreadable=unreadable)
+
+    def catalog(self):
+        return self.inventory()["candidates"]
 
     def resume(self, key=None, *, results=None, lookup=None):
         check(not (results and lookup is not None), "choose a single trusted result source")
@@ -149,9 +178,12 @@ class Project:
         else:
             st = self.current()
             if not st:
-                titles = self.catalog()
+                listing = self.inventory()
+                titles = listing["candidates"]
+                if listing["unreadable"]:
+                    return dict(status="inspect", **listing)
                 if len(titles) != 1:
-                    return {"status": "choose" if titles else "missing", "candidates": titles}
+                    return dict(status="choose" if titles else "missing", **listing)
                 st = self.store(titles[0]["task"])
         check(st.file.is_file() and not st.file.is_symlink(), "no such task in this project")
         s = st.read()
@@ -182,11 +214,11 @@ class Project:
         if lookup is not None:
             check(action == "resume" and callable(lookup), "lookup requires resume")
         if action == "list":
-            return dict(candidates=self.catalog())
+            return self.inventory()
         if action == "resume":
             return self.resume(key, results=results, lookup=lookup)
-        check(key is None, "use resume --task to select a task")
         st = None if action == "new" else self.current()
+        check(key is None or (st and key == st.task), "use resume --task to select a task")
         if action == "read":
             if not st:
                 return {"status": "unbound", "next": "resume for previous work or save for a new task"}
@@ -204,6 +236,10 @@ class Project:
             self.bind(st)
             return dict(status="saved", **view(s))
         check(st is not None, "no bound task; resume or save the initial task first")
+        if action == "purge-materials":
+            check(set(state.clean(payload)) == {"revision"} and type(payload["revision"]) is int,
+                  "explicit current revision required")
+            return view(st.purge_materials(payload["revision"]))
         if action == "collect":
             state.clean(payload)
             check(set(payload) == {"source", "items"} and isinstance(payload["items"], list), "use source and items")
@@ -228,71 +264,119 @@ class Project:
         raise ValueError("unsupported action")
 
 
+def editable_capture(row):
+    """Only ordinary line captures or a verified review row, never a host job or a question."""
+    src = row.get("source","")
+    if re.fullmatch(r"model@turn/\d+/\d+", src):
+        return bool(re.fullmatch(r"m\d+r\d+", row["id"])) and row.get("scope") is None
+    if row.get("scope") == "capture-review" and re.fullmatch(r"model@turn/\d+", src):
+        key = "review_" + hashlib.sha256(row["text"].encode("utf8")).hexdigest()[:40]
+        return row["id"]==key and row["text"]==row.get("evidence")
+    return False
+
+
 def save(st, payload, *, user_text=None):
     """Append in one atomic write. Destructive changes require an observed revision and a quote."""
     state.clean(payload)
-    allowed = {"active","pending","open","revision","replace","done","revoke","quote"}
+    allowed = {"active","pending","open","revision","replace","done","revoke","quote","draft"}
     check(not set(payload) - allowed, "unsupported fields")
     s = st.read()
     old = {r["id"]:(area, r) for area in state.AREAS for r in s[area]}
     changes = {"revision": s["revision"]}
     replace = payload.get("replace", {})
+    drafts = state.clean(payload.get("draft", {}))
     done = payload.get("done", [])
     revoke = payload.get("revoke", [])
     quote = payload.get("quote")
     if type(done) is dict:
-        check(state.valid_text(quote) and all(state.valid_text(q) and q in quote for q in done.values()),
-              "supply an acceptance excerpt for each id from the same user quote")
+        if done:
+            check(state.valid_text(quote) and all(state.valid_text(q) and q in quote and
+                  any(c.isalnum() for c in q) for q in done.values()),
+                  "supply an acceptance excerpt for each id from the same user quote")
+            check(len({q.strip() for q in done.values()})==len(done),
+                  "use distinct acceptance excerpts or acknowledge individual deliveries separately")
         done = list(done)
     check(type(replace) is dict and type(done) is list and type(revoke) is list, "expected update map and id arrays")
     check(type(payload.get("done")) is dict or len(done) <= 1,
           "multiple items need done as {id: acceptance excerpt} for each accepted item")
     touched = list(replace) + done + revoke
     check(all(state.key_ok(k) for k in touched) and len(touched)==len(set(touched)), "invalid or duplicate id")
-    if touched or "revision" in payload:
+    if touched or drafts or "revision" in payload:
         check(type(payload.get("revision")) is int and payload["revision"] == s["revision"], "read again before editing")
+    # A local draft is not evidence of delivery, approval or external execution.
+    for k, note in drafts.items():
+        check(k in old and k not in touched and state.valid_text(note), "one short draft per existing text item")
+        area, prior = old[k]
+        check(area=="open" and prior["source"]=="skill-user" and prior.get("scope")=="text" and
+              prior["status"] in ("todo","waiting") and "question" not in prior, "only local text deliverables")
+        row = dict(prior, status="waiting", conclusion=note)
+        if prior!=row:
+            changes.setdefault("open", []).append(row)
     if touched:
         check(state.valid_text(quote), "exact user confirmation or correction required")
         check(user_text is None or quote in user_text, "quote must come from this user turn")
     for k in touched:
         check(k in old, "unknown id")
         area, prior = old[k]
-        check(prior["source"]=="skill-user" and "question" not in prior, "use the original workflow for protected items")
+        capture = area in ("active","pending") and editable_capture(prior)
+        check((prior["source"]=="skill-user" or capture) and "question" not in prior,
+              "use the original workflow for protected items")
+        if prior.get("scope")=="capture-review":
+            check(k in revoke, "correct the original batch or explicitly revoke the review")
         if k in done:
-            check(area == "open" and prior.get("status")=="todo" and prior.get("scope")=="text",
+            check(area == "open" and prior.get("status") in ("todo","waiting") and prior.get("scope")=="text",
                   "only acknowledged deliverables")
         if k in revoke:
             check(area in ("active","pending"), "use done for an accepted deliverable")
         if k in replace:
-            text = replace[k]
-            check(state.valid_text(text) and text != prior["text"], "replacement must be short and changed")
-            changes.setdefault(area, []).append(dict(prior, text=text, evidence=quote))
+            check(state.valid_text(replace[k]), "replacement must be short")
+            text = replace[k].strip()
+            check(text != prior["text"].strip(), "replacement must change text")
+            row = dict(prior, text=text, evidence=quote, source="skill-user")
+            if area=="open" and row.get("scope")=="text" and row["status"]=="waiting":
+                row["status"]="todo"  # The retained draft predates this correction.
+            changes.setdefault(area, []).append(row)
     if done or revoke:
         changes.update(remove=done+revoke, reason=quote)
+    reserved = {r["scope"]:r["id"] for a in ("active","pending") for r in s[a]
+                if r["id"] not in revoke and r.get("scope","").startswith("topic:")}
     for area, prefix in (("active","r"),("pending","p"),("open","t")):
         values = payload.get(area, [])
         check(type(values) is list, "expected text arrays")
         retained = [r for r in s[area] if r["id"] not in done+revoke]
-        known = {replace.get(r["id"], r["text"]) for r in retained}
-        topics = {r["scope"]:(r["id"],replace.get(r["id"],r["text"])) for r in retained
+        updated = {r["id"]:r["text"] for r in changes.get(area,[])}
+        known = {r["text"].strip() for r in retained if r["id"] not in updated}
+        for text in updated.values():
+            check(text not in known,"replacement duplicates another record")
+            known.add(text)
+        topics = {r["scope"]:(r["id"],updated.get(r["id"],r["text"])) for r in retained
                   if r.get("source") == "skill-user" and r.get("scope","").startswith("topic:")}
         for n, value in enumerate(values, 1):
+            label = f"{area}[{n}] "
             scope = None
             if type(value) is dict:
                 check(area in ("active","pending") and set(value)=={"topic","text"} and
                       state.valid_text(value["topic"]) and len(value["topic"])<=96,
-                      "topic and text are supported for active or pending")
+                      label+"topic and text are supported for active or pending")
                 scope = "topic:" + unicodedata.normalize("NFC", value["topic"].strip())
                 value = value["text"]
-            check(state.valid_text(value), "keep only approved, short excerpts")
+            check(state.valid_text(value), label+"keep only approved, short excerpts")
             text = value.strip()
             if scope in topics:
                 prior, original = topics[scope]
-                check(original == text, f"topic already recorded as {prior}. Skip paraphrases, use replace with revision and quote for changes")
+                check(original == text, label+f"topic already recorded as {prior}. Skip paraphrases, use replace with revision and quote for changes")
                 continue
+            if scope in reserved:
+                raise ValueError(label+f"topic still in another section as {reserved[scope]}. Explicitly resolve the old record")
+            if scope:
+                # Do not guess whether a path with the object prefix dropped means the same rule.
+                suffix = "/" + scope.removeprefix("topic:")
+                match = next((uid for full,uid in reserved.items() if full.endswith(suffix)),None)
+                if match:
+                    raise ValueError(label+f"possibly shortened topic of {match}. Reuse that id for a change or qualify a distinct object")
             if scope is None and text in known:
                 continue
-            check(text not in known, "existing text has another scope. Read the record and reuse its id")
+            check(text not in known, label+"existing text has another scope. Read the record and reuse its id")
             known.add(text)
             uid = f"{prefix}{s['revision']+1}_{n}"
             check(uid not in old, "id conflict")
@@ -300,6 +384,7 @@ def save(st, payload, *, user_text=None):
             if scope:
                 row["scope"] = scope
                 topics[scope] = uid, text
+                reserved[scope] = uid
             if area=="open":
                 row.update(status="todo", scope="text")
             if area=="pending":
@@ -308,6 +393,16 @@ def save(st, payload, *, user_text=None):
     if len(changes)==1:
         check(s["revision"]>0, "no task data provided")
         return s
+    for area,other in (("active","pending"),("pending","active")):
+        if not changes.get(area):
+            continue
+        other_rows = {row["id"]:row for row in s[other] if row["id"] not in revoke}
+        other_rows.update((row["id"],row) for row in changes.get(other,[]))
+        occupied = {k:row["id"] for row in other_rows.values() for k in identities(row)}
+        for row in changes[area]:
+            for key in identities(row):
+                if key in occupied:
+                    raise ValueError(f"review {occupied[key]} in {other} before changing its classification")
     if touched:
         # Retain the user's acceptance or correction in the bounded material window.
         # Revision checks and the public patch path protect the existing receipt ledger.
@@ -321,22 +416,30 @@ def main():
     p.add_argument("--workspace", default=".")
     p.add_argument("--root")
     p.add_argument("--task")
+    p.add_argument("--session", help="stable identifier for an independent conversation")
+    display = p.add_mutually_exclusive_group()
+    display.add_argument("--full", action="store_true", help="unpaged JSON for controlled consumers")
+    display.add_argument("--cursor", help="next token from this task revision, with read only")
     p.add_argument("--input", help="UTF-8 JSON file, defaults to stdin for data commands")
     args = p.parse_args()
     try:
-        project = Project(args.workspace, args.root)
+        project = Project(args.workspace, args.root, args.session)
+        check(args.cursor is None or args.action=="read", "use read --cursor to continue")
         payload = None
         if args.action in WRITES:
-            if args.input:
-                with Path(args.input).open("rb") as f:
-                    raw = f.read(state.LIMIT+1)
-            else:
-                raw = sys.stdin.buffer.read(state.LIMIT+1)
-            check(len(raw) <= state.LIMIT, "input too large")
-            payload = json.loads(raw.decode("utf-8-sig"))
+            payload = json.loads(state.read_input(args.input))
         result = project.use(args.action, payload, args.task, args.input)
-        print(json.dumps(result, ensure_ascii=False))
-        return 2 if result.get("rejected") else 0
+        failed = bool(result.get("rejected"))
+        if "task" in result and "active" in result:
+            st = project.store(result["task"])
+            used = st.file.stat().st_size
+            if used >= state.LIMIT*.8:
+                result["capacity"] = dict(bytes=used,limit=state.LIMIT,
+                    warning="接近容量上限。核实后清理过期条款或旧材料，保留在途记录。")
+        if not args.full:
+            result = load("pages").pages(result, project.store("index").workspace, args.cursor)
+        print(json.dumps(result, ensure_ascii=False, separators=(",",":")))
+        return 2 if failed else 0
     except (KeyError, TypeError, ValueError, OSError, RecursionError) as ex:
         print(json.dumps(dict(error=str(ex), proceed=False),ensure_ascii=False))
         return 2

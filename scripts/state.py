@@ -1,6 +1,6 @@
 """Local task snapshot. Requires Python 3.10+ and no external packages."""
 from __future__ import annotations
-import argparse, copy, hashlib, json, os, re, sys, tempfile
+import argparse, copy, hashlib, json, os, re, sys, tempfile, time
 from pathlib import Path
 
 AREAS=("active","pending","open")
@@ -13,6 +13,16 @@ SHORT=512
 
 def check(ok,msg):
     if not ok: raise ValueError(msg)
+
+def read_input(path=None):
+    """Cap file and standard input reads before decoding, even for invalid input."""
+    if path:
+        with Path(path).open("rb") as stream:
+            raw=stream.read(LIMIT+1)
+    else:
+        raw=sys.stdin.buffer.read(LIMIT+1)
+    check(len(raw)<=LIMIT,"input too large")
+    return raw.decode("utf-8-sig")
 
 def clean(obj):
     check(type(obj) is dict,"JSON object required")
@@ -131,6 +141,7 @@ class Store:
         self.folder=base.resolve()/self.workspace
         self.file=self.folder/("task-"+hashlib.sha256(task.encode()).hexdigest()+".json")
     def read(self):
+        check(not self.file.is_symlink(),"invalid snapshot link")
         try:
             with self.file.open("rb") as fp:raw=fp.read(LIMIT+1)
         except FileNotFoundError:
@@ -290,7 +301,10 @@ class Store:
         self.folder.mkdir(mode=0o700,parents=True,exist_ok=True)
         lock=self.file.with_suffix(".lock")
         try: fd=os.open(lock,os.O_EXCL|os.O_CREAT|os.O_WRONLY,0o600)
-        except FileExistsError:raise ValueError("snapshot locked; inspect writer before retry")
+        except FileExistsError:
+            try:age=str(max(0,int(time.time()-lock.lstat().st_mtime)))+"s"
+            except OSError:age="unknown"
+            raise ValueError(f"snapshot locked at {lock} (age={age}). Inspect the writer before retry") from None
         try:
             os.close(fd)
             s=self.read()
@@ -341,6 +355,15 @@ class Store:
             s["revision"]+=1
             validate_snapshot(s,self.workspace,self.task)
             data=(json.dumps(s,ensure_ascii=False,indent=2)+"\n").encode("utf-8")
+            if len(data)>LIMIT:
+                # First recover whitespace. Only a retirement can roll out older material early.
+                def compact():
+                    return (json.dumps(s,ensure_ascii=False,separators=(",",":"))+"\n").encode("utf8")
+                data=compact()
+                if observed_quote is not None and delta.get("remove"):
+                    while len(data)>LIMIT and len(s["materials"])>1:
+                        s["materials"].pop(0)
+                        data=compact()
             check(len(data)<=LIMIT,"snapshot too large; no truncation")
             with tempfile.NamedTemporaryFile(dir=self.folder,prefix=".snapshot-",delete=False) as tmp:
                 try:
@@ -372,10 +395,8 @@ def main():
         if args.operation=="read":state=store.read()
         elif args.operation=="purge-materials":state=store.purge_materials(args.revision)
         else:
-            body=Path(args.input).read_bytes() if args.input else sys.stdin.buffer.read(LIMIT+1)
-            check(len(body)<=LIMIT,"change too large")
-            source=Path(args.source_file).read_text(encoding="utf-8-sig") if args.source_file else None
-            raw=body.decode("utf-8-sig")
+            raw=read_input(args.input)
+            source=read_input(args.source_file) if args.source_file else None
             if args.operation=="observe":state=store.observe(raw)
             elif args.operation=="save":state=store.save_bound(json.loads(raw),args.seq,source)
             else:state=store.patch(json.loads(raw),source)
